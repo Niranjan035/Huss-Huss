@@ -1,26 +1,35 @@
 {
-  "name": "try-1",
+  "name": "huss-huss-huss",
   "private": true,
-  "version": "0.0.0",
+  "version": "1.0.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "tsc && vite build",
-    "preview": "vite preview"
-  },
-  "devDependencies": {
-    "@types/react": "^19.3.3",
-    "@types/react-dom": "^19.3.0",
-    "@vitejs/plugin-react": "^6.3.1",
-    "typescript": "~7.0.2",
-    "vite": "^8.4.2",
-    "vitest": "^5.1.2"
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit",
+    "smoke": "node scripts/smoke.mjs",
+    "smoke:interaction": "node scripts/interaction.mjs",
+    "smoke:errors": "node scripts/errors.mjs",
+    "smoke:layout": "node scripts/layout.mjs",
+    "smoke:hardware": "node scripts/hardware.mjs"
   },
   "dependencies": {
     "@fontsource/anton": "^5.3.1",
     "@fontsource/space-grotesk": "^5.3.1",
     "@mediapipe/tasks-vision": "^1.3.0",
+    "lucide-react": "^1.90.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"
+  },
+  "devDependencies": {
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.3.1",
+    "puppeteer-core": "^26.1.0",
+    "typescript": "^7.0.2",
+    "vite": "^8.4.2",
+    "vitest": "^5.1.2"
   }
 }
