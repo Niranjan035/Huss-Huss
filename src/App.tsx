@@ -5,7 +5,8 @@ import { GameplayScreen } from './components/GameplayScreen'
 import { LandingScreen } from './components/LandingScreen'
 import { ResultsScreen } from './components/ResultsScreen'
 import { GameSession } from './game/GameSession'
-import { SoundManager } from './game/SoundManager'
+import { connectSliceAudio } from './game/sliceAudio'
+import { DEFAULT_VOLUME, SoundManager } from './game/SoundManager'
 import type {
   GameResults,
   ScreenName,
@@ -24,6 +25,21 @@ export default function App() {
   const [failure, setFailure] = useState<SessionFailure | null>(null)
   const [results, setResults] = useState<GameResults | null>(null)
   const [muted, setMuted] = useState(() => sound.isMuted())
+  const [volume, setVolumeState] = useState(() => sound.getVolume())
+
+  useEffect(() => {
+    // Decode the authentic clip in the background so even the very first slice
+    // has the real recording ready. Playback still waits for a real gesture.
+    sound.prepare()
+
+    // Unlock audio on the first real gesture so mobile browsers allow the
+    // recording to play later, as soon as objects start getting sliced.
+    const unlock = () => {
+      void sound.unlock().catch(() => undefined)
+    }
+    window.addEventListener('pointerdown', unlock, { once: true })
+    return () => window.removeEventListener('pointerdown', unlock)
+  }, [sound])
 
   useEffect(() => {
     const unsubscribePhase = session.on('phase', setPhase)
@@ -31,12 +47,7 @@ export default function App() {
     const unsubscribeError = session.on('error', (nextFailure) => {
       setFailure(nextFailure)
     })
-    const unsubscribeRep = session.on('rep', (rep) => {
-      sound.playHuss(rep.streak)
-      if (rep.streak > 0 && rep.streak % 10 === 0) {
-        sound.playMilestone()
-      }
-    })
+    const unsubscribeSlice = connectSliceAudio(session, sound)
     const unsubscribeFinish = session.on('finish', (nextResults) => {
       setResults(nextResults)
       setScreen('results')
@@ -46,7 +57,7 @@ export default function App() {
       unsubscribePhase()
       unsubscribeStream()
       unsubscribeError()
-      unsubscribeRep()
+      unsubscribeSlice()
       unsubscribeFinish()
       session.dispose()
       sound.destroy()
@@ -62,9 +73,31 @@ export default function App() {
   }, [failure, screen])
 
   function handleToggleSound() {
-    const nextMuted = sound.toggleMuted()
-    setMuted(nextMuted)
-    if (!nextMuted) {
+    const silent = sound.isMuted() || sound.getVolume() <= 0
+
+    if (silent) {
+      if (sound.getVolume() <= 0) sound.setVolume(DEFAULT_VOLUME)
+      sound.setMuted(false)
+      setVolumeState(sound.getVolume())
+      setMuted(false)
+      void sound.unlock().catch(() => undefined)
+      return
+    }
+
+    sound.setMuted(true)
+    setMuted(true)
+  }
+
+  function handleVolumeChange(nextVolume: number) {
+    sound.setVolume(nextVolume)
+    setVolumeState(sound.getVolume())
+
+    if (nextVolume > 0 && sound.isMuted()) {
+      sound.setMuted(false)
+      setMuted(false)
+    }
+
+    if (nextVolume > 0) {
       void sound.unlock().catch(() => undefined)
     }
   }
@@ -136,7 +169,9 @@ export default function App() {
       {screen === 'landing' && (
         <LandingScreen
           muted={muted}
+          volume={volume}
           onToggleSound={handleToggleSound}
+          onVolumeChange={handleVolumeChange}
           onStart={handleBeginChallenge}
         />
       )}
@@ -149,7 +184,9 @@ export default function App() {
           stream={stream}
           failure={failure}
           muted={muted}
+          volume={volume}
           onToggleSound={handleToggleSound}
+          onVolumeChange={handleVolumeChange}
           onBack={handleSetupBack}
           onRetry={handleSetupRetry}
           onStart={handleStartRound}
@@ -161,7 +198,9 @@ export default function App() {
           stream={stream}
           sound={sound}
           muted={muted}
+          volume={volume}
           onToggleSound={handleToggleSound}
+          onVolumeChange={handleVolumeChange}
           onDone={handleCountdownDone}
         />
       )}
@@ -172,7 +211,9 @@ export default function App() {
           stream={stream}
           phase={phase}
           muted={muted}
+          volume={volume}
           onToggleSound={handleToggleSound}
+          onVolumeChange={handleVolumeChange}
           onRestart={handleGameplayRestart}
           onQuit={resetToHome}
         />
@@ -182,7 +223,9 @@ export default function App() {
         <ResultsScreen
           results={results}
           muted={muted}
+          volume={volume}
           onToggleSound={handleToggleSound}
+          onVolumeChange={handleVolumeChange}
           onPlayAgain={handlePlayAgain}
           onHome={resetToHome}
         />

@@ -5,7 +5,9 @@ import { SoundToggle } from './SoundToggle'
 
 interface LandingScreenProps {
   muted: boolean
+  volume: number
   onToggleSound: () => void
+  onVolumeChange: (volume: number) => void
   onStart: () => void
 }
 
@@ -19,7 +21,13 @@ const TICKER_ITEMS = [
   'DIGNITY OPTIONAL',
 ]
 
-export function LandingScreen({ muted, onToggleSound, onStart }: LandingScreenProps) {
+export function LandingScreen({
+  muted,
+  volume,
+  onToggleSound,
+  onVolumeChange,
+  onStart,
+}: LandingScreenProps) {
   return (
     <div className="screen landing">
       <div className="landing__glow landing__glow--acid" />
@@ -29,7 +37,12 @@ export function LandingScreen({ muted, onToggleSound, onStart }: LandingScreenPr
         <Brand />
         <div className="landing__nav-side">
           <span className="nav-note">CAMERA ON. DIGNITY OFF.</span>
-          <SoundToggle muted={muted} onToggle={onToggleSound} />
+          <SoundToggle
+            muted={muted}
+            volume={volume}
+            onToggle={onToggleSound}
+            onVolumeChange={onVolumeChange}
+          />
         </div>
       </header>
 

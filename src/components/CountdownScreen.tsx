@@ -8,7 +8,9 @@ interface CountdownScreenProps {
   stream: MediaStream | null
   sound: SoundManager
   muted: boolean
+  volume: number
   onToggleSound: () => void
+  onVolumeChange: (volume: number) => void
   onDone: () => void
 }
 
@@ -19,7 +21,9 @@ export function CountdownScreen({
   stream,
   sound,
   muted,
+  volume,
   onToggleSound,
+  onVolumeChange,
   onDone,
 }: CountdownScreenProps) {
   const [step, setStep] = useState(0)
@@ -83,7 +87,13 @@ export function CountdownScreen({
 
       <header className="countdown__nav">
         <Brand small />
-        <SoundToggle muted={muted} onToggle={onToggleSound} compact />
+        <SoundToggle
+          muted={muted}
+          volume={volume}
+          onToggle={onToggleSound}
+          onVolumeChange={onVolumeChange}
+          compact
+        />
       </header>
 
       <main className="countdown__main">

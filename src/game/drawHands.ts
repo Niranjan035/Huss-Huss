@@ -1,4 +1,5 @@
-import type { TrackedHand } from './types'
+import { projectToStage } from './projection'
+import type { TrackedHand, Viewport } from './types'
 
 const HAND_CONNECTIONS: ReadonlyArray<readonly [number, number]> = [
   [0, 1],
@@ -31,16 +32,17 @@ const HAND_COLORS = {
   Right: { line: '#ff3f8e', glow: 'rgba(255, 63, 142, 0.55)' },
 }
 
-export function drawHandOverlay(
-  canvas: HTMLCanvasElement,
-  hands: TrackedHand[],
-  videoWidth: number,
-  videoHeight: number,
-): void {
+export interface OverlayContext {
+  context: CanvasRenderingContext2D
+  cssWidth: number
+  cssHeight: number
+  dpr: number
+}
+
+export function prepareOverlay(canvas: HTMLCanvasElement): OverlayContext | null {
   const cssWidth = canvas.clientWidth
   const cssHeight = canvas.clientHeight
-
-  if (cssWidth === 0 || cssHeight === 0) return
+  if (cssWidth === 0 || cssHeight === 0) return null
 
   const dpr = Math.min(window.devicePixelRatio || 1, 2)
   const targetWidth = Math.round(cssWidth * dpr)
@@ -52,32 +54,71 @@ export function drawHandOverlay(
   }
 
   const context = canvas.getContext('2d')
-  if (!context) return
+  if (!context) return null
 
   context.setTransform(dpr, 0, 0, dpr, 0, 0)
-  context.clearRect(0, 0, cssWidth, cssHeight)
+  return { context, cssWidth, cssHeight, dpr }
+}
 
+export function clearOverlay(overlay: OverlayContext): void {
+  overlay.context.clearRect(0, 0, overlay.cssWidth, overlay.cssHeight)
+}
+
+export function drawHandOverlay(
+  canvas: HTMLCanvasElement,
+  hands: TrackedHand[],
+  videoWidth: number,
+  videoHeight: number,
+): void {
+  const overlay = prepareOverlay(canvas)
+  if (!overlay) return
+  clearOverlay(overlay)
+  drawHandSkeleton(
+    overlay.context,
+    hands,
+    videoWidth,
+    videoHeight,
+    overlay.cssWidth,
+    overlay.cssHeight,
+  )
+}
+
+export function drawHandSkeleton(
+  context: CanvasRenderingContext2D,
+  hands: TrackedHand[],
+  videoWidth: number,
+  videoHeight: number,
+  cssWidth: number,
+  cssHeight: number,
+  alpha = 1,
+): void {
   if (hands.length === 0 || videoWidth === 0 || videoHeight === 0) return
 
-  const scale = Math.max(cssWidth / videoWidth, cssHeight / videoHeight)
-  const offsetX = (cssWidth - videoWidth * scale) / 2
-  const offsetY = (cssHeight - videoHeight * scale) / 2
-
-  const project = (x: number, y: number): [number, number] => {
-    const displayX = offsetX + x * videoWidth * scale
-    return [cssWidth - displayX, offsetY + y * videoHeight * scale]
+  const viewport: Viewport = {
+    videoWidth,
+    videoHeight,
+    stageWidth: cssWidth,
+    stageHeight: cssHeight,
   }
+  const toPixels = (x: number, y: number): [number, number] => {
+    const projected = projectToStage(viewport, x, y)
+    return [projected.x * cssWidth, projected.y * cssHeight]
+  }
+
+  context.save()
+  context.globalAlpha = alpha
 
   for (const hand of hands) {
     const colors = HAND_COLORS[hand.label]
-    const points = hand.landmarks.map((point) => project(point.x, point.y))
-    const [palmX, palmY] = project(hand.palmX, hand.palmY)
+    const points = hand.landmarks.map((point) => toPixels(point.x, point.y))
+    const [palmX, palmY] = toPixels(hand.palmX, hand.palmY)
     const palmRadius = Math.max(
       16,
-      hand.palmSize * Math.min(videoWidth, videoHeight) * scale * 0.75,
+      hand.palmSize * Math.min(videoWidth, videoHeight) *
+        Math.max(cssWidth / videoWidth, cssHeight / videoHeight) *
+        0.75,
     )
 
-    // Soft aura around the palm.
     const aura = context.createRadialGradient(
       palmX,
       palmY,
@@ -93,7 +134,6 @@ export function drawHandOverlay(
     context.arc(palmX, palmY, palmRadius, 0, Math.PI * 2)
     context.fill()
 
-    // Translucent palm fill.
     context.beginPath()
     PALM_SHAPE.forEach((index, pointIndex) => {
       const [x, y] = points[index]
@@ -139,7 +179,59 @@ export function drawHandOverlay(
       context.fillStyle = '#ffffff'
       context.fill()
     }
+
+    // Setup/calibration shows an unmistakable index-fingertip reticle so the
+    // player can see exactly what the game is tracking. In gameplay the blade
+    // itself is the indicator, so the skeleton stays faint and uncluttered.
+    if (alpha >= 0.5 && hand.landmarks[8]) {
+      const [tipX, tipY] = toPixels(hand.landmarks[8].x, hand.landmarks[8].y)
+      const pulse = 1 + Math.sin(performance.now() / 160) * 0.12
+      context.save()
+      context.globalCompositeOperation = 'lighter'
+      const halo = context.createRadialGradient(
+        tipX,
+        tipY,
+        1,
+        tipX,
+        tipY,
+        30 * pulse,
+      )
+      halo.addColorStop(0, colors.glow)
+      halo.addColorStop(0.45, colors.glow.replace('0.55', '0.2'))
+      halo.addColorStop(1, 'rgba(0, 0, 0, 0)')
+      context.fillStyle = halo
+      context.beginPath()
+      context.arc(tipX, tipY, 30 * pulse, 0, Math.PI * 2)
+      context.fill()
+      context.restore()
+
+      context.save()
+      context.strokeStyle = colors.line
+      context.lineWidth = 2
+      context.shadowColor = colors.line
+      context.shadowBlur = 10
+      context.beginPath()
+      context.arc(tipX, tipY, 11 * pulse, 0, Math.PI * 2)
+      context.stroke()
+      context.beginPath()
+      context.moveTo(tipX - 17, tipY)
+      context.lineTo(tipX - 6, tipY)
+      context.moveTo(tipX + 6, tipY)
+      context.lineTo(tipX + 17, tipY)
+      context.moveTo(tipX, tipY - 17)
+      context.lineTo(tipX, tipY - 6)
+      context.moveTo(tipX, tipY + 6)
+      context.lineTo(tipX, tipY + 17)
+      context.stroke()
+      context.beginPath()
+      context.arc(tipX, tipY, 3.2, 0, Math.PI * 2)
+      context.fillStyle = '#ffffff'
+      context.fill()
+      context.restore()
+    }
   }
+
+  context.restore()
 }
 
 export function clearHandOverlay(canvas: HTMLCanvasElement): void {

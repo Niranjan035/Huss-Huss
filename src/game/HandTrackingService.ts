@@ -33,9 +33,12 @@ export class HandTrackingService {
       },
       runningMode: 'VIDEO' as const,
       numHands: 2,
-      minHandDetectionConfidence: 0.5,
-      minHandPresenceConfidence: 0.5,
-      minTrackingConfidence: 0.45,
+      // Slightly more forgiving than the defaults: a hand at the edge of frame
+      // or pointing toward the camera should keep tracking instead of blinking
+      // out. False positives are filtered later by the slice-confidence gate.
+      minHandDetectionConfidence: 0.4,
+      minHandPresenceConfidence: 0.4,
+      minTrackingConfidence: 0.35,
     }
 
     let landmarker: HandLandmarker

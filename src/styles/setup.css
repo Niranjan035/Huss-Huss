@@ -342,6 +342,107 @@
   backdrop-filter: blur(8px);
 }
 
+.camera-stage__calibration {
+  position: absolute;
+  left: 50%;
+  bottom: 44px;
+  transform: translateX(-50%);
+  z-index: 4;
+  width: min(470px, calc(100% - 32px));
+  padding: 11px 13px;
+  border-radius: 14px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(8, 8, 10, 0.8);
+  backdrop-filter: blur(12px);
+  box-shadow: 0 18px 40px -24px rgba(0, 0, 0, 0.9);
+}
+
+.camera-stage__calibration.is-live {
+  border-color: rgba(216, 255, 62, 0.42);
+}
+
+.camera-stage__calibration.is-waiting {
+  border-color: rgba(255, 107, 107, 0.38);
+}
+
+.calibration__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.calibration__status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  color: var(--danger);
+}
+
+.is-live .calibration__status {
+  color: var(--acid);
+}
+
+.calibration__dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: currentColor;
+  box-shadow: 0 0 8px currentColor;
+}
+
+.is-waiting .calibration__dot {
+  animation: tracking-lost-pulse 1.4s ease-out infinite;
+  box-shadow: none;
+}
+
+.calibration__count {
+  font-size: 8px;
+  font-weight: 700;
+  letter-spacing: 0.14em;
+  color: var(--dim);
+}
+
+.calibration__prompt {
+  margin: 5px 0 9px;
+  font-size: 10.5px;
+  line-height: 1.45;
+  color: var(--muted);
+}
+
+.calibration__directions {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.calibration__directions span {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 5px 4px;
+  border-radius: 7px;
+  border: 1px solid var(--line-soft);
+  font-size: 7.5px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  color: var(--dim);
+  transition:
+    color 160ms ease,
+    background 160ms ease,
+    border-color 160ms ease;
+}
+
+.calibration__directions span.is-done {
+  background: var(--acid);
+  border-color: var(--acid);
+  color: #0a0b05;
+}
+
 .camera-stage__bottom {
   position: absolute;
   left: 16px;
@@ -833,6 +934,16 @@
 
   .camera-stage__bottom {
     font-size: 7.5px;
+  }
+
+  .camera-stage__calibration {
+    bottom: 40px;
+    padding: 9px 10px;
+  }
+
+  .calibration__prompt {
+    font-size: 9.5px;
+    margin-bottom: 7px;
   }
 
   .camera-stage__privacy {

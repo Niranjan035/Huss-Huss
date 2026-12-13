@@ -7,6 +7,11 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const projectRoot = path.resolve(__dirname, '..')
 const screenshotDir = path.join(projectRoot, '.smoke')
 const baseUrl = process.env.SMOKE_URL ?? 'http://127.0.0.1:4173/'
+const testUrl = (() => {
+  const url = new URL(baseUrl)
+  url.searchParams.set('slice-test', '1')
+  return url.href
+})()
 const chromePath =
   process.env.CHROME_PATH ?? 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe'
 const handImagePath =
@@ -42,6 +47,69 @@ try {
   })
   page.on('pageerror', (error) => pageErrors.push(error.message))
 
+  // Instrument the audio path before the app boots so the test can prove that
+  // the original recording is started for each slice and that speech synthesis
+  // is never used.
+  await page.evaluateOnNewDocument(() => {
+    // Make the test's synthetic hand movement qualify as a swipe, and quietly
+    // place an object under the real tracked fingertip while it moves fast.
+    try {
+      window.localStorage.setItem(
+        'huss-huss-huss:tuning',
+        JSON.stringify({
+          minSwipeSpeed: 0.35,
+          tipRadius: 0.09,
+          historyMs: 145,
+          smoothingMs: 22,
+          missingGraceMs: 420,
+          comboGraceMs: 1500,
+        }),
+      )
+    } catch {
+      // Ignore storage restrictions in the test browser.
+    }
+
+    window.__sliceDriver = window.setInterval(() => {
+      const debug = window.__hussDebug
+      if (!debug) return
+      const tips = debug.tips()
+      const tip = tips.Left ?? tips.Right
+      if (!tip || !tip.visible || tip.speed < 0.4) return
+      debug.spawn(tip.x, tip.y)
+    }, 150)
+  })
+
+  await page.evaluateOnNewDocument(() => {
+    const probe = { starts: [], speechCalls: 0 }
+    window.__audioProbe = probe
+
+    const proto = window.AudioContext?.prototype
+    if (proto) {
+      const originalCreate = proto.createBufferSource
+      proto.createBufferSource = function (...args) {
+        const source = originalCreate.apply(this, args)
+        const originalStart = source.start.bind(source)
+        source.start = (...startArgs) => {
+          probe.starts.push({
+            at: performance.now(),
+            duration: source.buffer?.duration ?? null,
+            rate: source.playbackRate?.value ?? null,
+          })
+          return originalStart(...startArgs)
+        }
+        return source
+      }
+    }
+
+    if (window.speechSynthesis) {
+      const originalSpeak = window.speechSynthesis.speak.bind(window.speechSynthesis)
+      window.speechSynthesis.speak = (...args) => {
+        probe.speechCalls += 1
+        return originalSpeak(...args)
+      }
+    }
+  })
+
   if (handImage) {
     await page.evaluateOnNewDocument((dataUrl) => {
       const canvas = document.createElement('canvas')
@@ -64,7 +132,7 @@ try {
           if (loaded) {
             const scale = 1280 / image.naturalHeight
             const width = image.naturalWidth * scale
-            const offset = Math.sin((t / 1.5) * Math.PI * 2) * 120
+            const offset = Math.sin((t / 0.8) * Math.PI * 2) * 110
             context.drawImage(image, (720 - width) / 2, offset, width, 1280)
           }
           requestAnimationFrame(paint)
@@ -86,7 +154,7 @@ try {
     }, handImage)
   }
 
-  await page.goto(baseUrl, { waitUntil: 'networkidle2', timeout: 60_000 })
+  await page.goto(testUrl, { waitUntil: 'networkidle2', timeout: 60_000 })
   await page.waitForSelector('.landing')
 
   const text = (selector) =>
@@ -147,11 +215,66 @@ try {
     pressed: document.querySelector('.screen-nav .sound-toggle')?.getAttribute('aria-pressed') ?? '',
   }))
 
+  // Volume control opens, persists the new level, and updates its label.
+  await page.click('.screen-nav .sound-volume-toggle')
+  await page.waitForSelector('.volume-popover')
+  await page.$eval('.volume-popover input[type="range"]', (input) => {
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set
+    setter.call(input, '45')
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+    input.dispatchEvent(new Event('change', { bubbles: true }))
+  })
+  await sleep(150)
+  report.volume = await page.evaluate(() => ({
+    stored: window.localStorage.getItem('huss-huss-huss:volume'),
+    slider: document.querySelector('.volume-popover input[type="range"]')?.value ?? '',
+    label: document.querySelector('.sound-volume-toggle')?.getAttribute('aria-label') ?? '',
+    percent: document.querySelector('.volume-popover__head span:last-child')?.textContent ?? '',
+  }))
+  await page.keyboard.press('Escape')
+  await page.waitForFunction(() => !document.querySelector('.volume-popover'))
+
   // Pause / resume.
   await page.click('.btn--start')
   await page.waitForSelector('.gameplay', { timeout: 15_000 })
-  await sleep(1800)
+  await page.waitForFunction(
+    () => {
+      const snapshot = window.__hussDebug?.snapshot?.()
+      if (!snapshot) return false
+      return snapshot.slicesByHand.Left + snapshot.slicesByHand.Right >= 3
+    },
+    { timeout: 25_000, polling: 100 },
+  )
+  await sleep(300)
   const beforePauseScore = await text('.score-board__value')
+  report.audio = await page.evaluate((scoreText) => {
+    const audioEntries = performance
+      .getEntriesByType('resource')
+      .filter((entry) => /\/audio\/[^/]+$/.test(entry.name))
+      .map((entry) => entry.name.split('/').pop())
+    const assets = [...new Set(audioEntries)].sort()
+    const probe = window.__audioProbe ?? { starts: [], speechCalls: 0 }
+    const starts = probe.starts
+    const memeStarts = starts.filter(
+      (entry) => entry.duration !== null && entry.duration > 0.9 && entry.duration < 1.2,
+    )
+    const snapshot = window.__hussDebug?.snapshot?.()
+    const slices = snapshot
+      ? snapshot.slicesByHand.Left + snapshot.slicesByHand.Right
+      : 0
+    return {
+      assets,
+      count: assets.length,
+      wavAssets: assets.filter((name) => /\.wav$/i.test(name)),
+      scoreAtCheck: Number(scoreText.replace(/\D/g, '')) || 0,
+      slicesAtCheck: slices,
+      starts: starts.length,
+      memeStarts: memeStarts.length,
+      durations: [...new Set(memeStarts.map((entry) => Number(entry.duration.toFixed(3))))],
+      rates: [...new Set(starts.map((entry) => entry.rate))],
+      speechCalls: probe.speechCalls,
+    }
+  }, beforePauseScore)
   await page.click('.gameplay__hud .icon-button')
   await page.waitForSelector('.pause-overlay')
   const pausedAt = await text('.timer-box__value')
@@ -254,10 +377,39 @@ try {
   if (report.muted?.pressed !== 'false') failures.push('muted toggle state wrong')
   if (report.unmuted?.stored !== '0') failures.push('unmute preference was not stored')
   if (report.unmuted?.pressed !== 'true') failures.push('unmuted toggle state wrong')
+  if (Math.abs(Number(report.volume?.stored) - 0.45) > 0.001) {
+    failures.push('volume preference was not stored')
+  }
+  if (report.volume?.slider !== '45') failures.push('volume slider did not update')
+  if (report.volume?.percent !== '45%') failures.push('volume percentage label wrong')
+  if (!/volume/i.test(report.volume?.label ?? '')) failures.push('volume label wrong')
   if (!report.pause?.frozen) failures.push('timer kept running while paused')
   if (!report.afterResume?.resumed) failures.push('timer did not resume')
   if (!report.escapePaused) failures.push('escape did not pause')
   if (!report.restartCountdown) failures.push('restart did not rerun countdown')
+  if (!report.audio?.assets?.includes('huss-meme.mp3')) {
+    failures.push('original HUSS recording did not load')
+  }
+  if ((report.audio?.wavAssets ?? []).length > 0) {
+    failures.push('generated HUSS WAV assets were still requested')
+  }
+  if (report.audio?.speechCalls !== 0) failures.push('speech synthesis was used for HUSS audio')
+  // One extra start comes from the "HUSS!" countdown hit, so every slice must
+  // push the count past `slices + 1`.
+  const expectedMemeStarts = (report.audio?.slicesAtCheck ?? 0) + 1
+  if ((report.audio?.memeStarts ?? 0) < expectedMemeStarts) {
+    failures.push(
+      `original recording started ${report.audio?.memeStarts ?? 0} times for ${
+        report.audio?.slicesAtCheck ?? 0
+      } slices (expected at least ${expectedMemeStarts})`,
+    )
+  }
+  if ((report.audio?.rates ?? []).some((rate) => rate !== 1)) {
+    failures.push('recording playback rate was altered')
+  }
+  if ((report.audio?.durations ?? []).length !== 1) {
+    failures.push('recording duration was inconsistent')
+  }
   if (!report.quit?.releasedAfterQuit) failures.push('camera not released on quit')
   if (report.reacquired?.calls !== 2) failures.push('camera was not reacquired after quit')
   if (!report.finalRelease?.allEnded) failures.push('camera tracks left running')

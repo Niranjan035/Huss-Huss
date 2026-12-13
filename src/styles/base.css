@@ -12,6 +12,7 @@
   --violet: #c084fc;
   --sky: #38bdf8;
   --amber: #fbbf24;
+  --danger: #ff6b6b;
   --line: rgba(255, 255, 255, 0.12);
   --line-soft: rgba(255, 255, 255, 0.07);
   --display: 'Anton', 'Arial Narrow', Impact, sans-serif;
@@ -428,6 +429,73 @@ canvas {
   width: 38px;
   height: 38px;
   justify-content: center;
+}
+
+.sound-control {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.sound-volume-toggle {
+  display: grid;
+  place-items: center;
+  width: 38px;
+  height: 38px;
+  border-radius: 50%;
+  border: 1px solid var(--line);
+  background: rgba(255, 255, 255, 0.03);
+  color: var(--cream);
+  transition:
+    border-color 160ms ease,
+    color 160ms ease,
+    background 160ms ease;
+}
+
+.sound-volume-toggle:hover,
+.sound-volume-toggle[aria-expanded='true'] {
+  border-color: rgba(216, 255, 62, 0.5);
+  color: var(--acid);
+  background: rgba(216, 255, 62, 0.06);
+}
+
+.volume-popover {
+  position: absolute;
+  top: calc(100% + 10px);
+  right: 0;
+  z-index: 40;
+  width: min(220px, calc(100vw - 32px));
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 13px 14px 14px;
+  border-radius: 14px;
+  border: 1px solid var(--line);
+  background: var(--bg-panel);
+  box-shadow: 0 24px 50px -20px #000;
+  animation: fade-in 150ms ease;
+}
+
+.volume-popover__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.18em;
+  color: var(--dim);
+}
+
+.volume-popover__head span:last-child {
+  color: var(--acid);
+}
+
+.volume-popover input[type='range'] {
+  width: 100%;
+  margin: 0;
+  accent-color: var(--acid);
+  cursor: pointer;
 }
 
 /* ---------- Pills / chips ---------- */

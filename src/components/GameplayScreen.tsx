@@ -11,7 +11,7 @@ import {
   Zap,
 } from 'lucide-react'
 import type { GameSession } from '../game/GameSession'
-import type { HandLabel, HudState, RepEvent, SessionPhase } from '../game/types'
+import type { GameplayEvent, HudState, SessionPhase, SliceEvent } from '../game/types'
 import { Brand } from './Brand'
 import { SoundToggle } from './SoundToggle'
 
@@ -20,26 +20,47 @@ interface GameplayScreenProps {
   stream: MediaStream | null
   phase: SessionPhase
   muted: boolean
+  volume: number
   onToggleSound: () => void
+  onVolumeChange: (volume: number) => void
   onRestart: () => void
   onQuit: () => void
 }
 
 interface BurstState {
   id: number
-  score: number
-  streak: number
-  hand: HandLabel
+  word: string
+  meta: string
+  x: number
+  y: number
   rotate: number
   drift: number
+}
+
+interface SliceFloat {
+  id: number
+  points: number
+  x: number
+  y: number
+  bonus: boolean
+  rainbow: boolean
+}
+
+interface ImpactState {
+  id: number
+  rainbow: boolean
 }
 
 const EMPTY_HUD: HudState = {
   remainingMs: 30000,
   durationMs: 30000,
   score: 0,
-  streak: 0,
-  bestStreak: 0,
+  combo: 0,
+  bestCombo: 0,
+  multiplier: 1,
+  bonusCount: 0,
+  doublePoints: false,
+  slowMotion: false,
   handCount: 0,
   handLabels: [],
 }
@@ -49,15 +70,20 @@ export function GameplayScreen({
   stream,
   phase,
   muted,
+  volume,
   onToggleSound,
+  onVolumeChange,
   onRestart,
   onQuit,
 }: GameplayScreenProps) {
   const videoRef = useRef<HTMLVideoElement>(null)
   const canvasRef = useRef<HTMLCanvasElement>(null)
-  const burstId = useRef(0)
+  const effectId = useRef(0)
   const [hud, setHud] = useState<HudState>(EMPTY_HUD)
   const [burst, setBurst] = useState<BurstState | null>(null)
+  const [floats, setFloats] = useState<SliceFloat[]>([])
+  const [gameEvent, setGameEvent] = useState<GameplayEvent | null>(null)
+  const [impact, setImpact] = useState<ImpactState | null>(null)
 
   const paused = phase === 'paused'
   const seconds = Math.ceil(hud.remainingMs / 1000)
@@ -77,22 +103,77 @@ export function GameplayScreen({
 
   useEffect(() => {
     const unsubscribeHud = session.on('hud', setHud)
-    const unsubscribeRep = session.on('rep', (rep: RepEvent) => {
-      burstId.current += 1
-      setBurst({
-        id: burstId.current,
-        score: rep.score,
-        streak: rep.streak,
-        hand: rep.hand,
-        rotate: (Math.random() - 0.5) * 14,
-        drift: (Math.random() - 0.5) * 90,
-      })
+    const unsubscribeEvent = session.on('event', (event) => {
+      setGameEvent(event)
+      if (event.type === 'rainbow' || event.type === 'frenzy' || event.type === 'golden-rain') {
+        effectId.current += 1
+        setImpact({ id: effectId.current, rainbow: event.type === 'rainbow' })
+      }
+    })
+    const unsubscribeSlice = session.on('slice', (slice: SliceEvent) => {
+      effectId.current += 1
+      const id = effectId.current
+      const milestone =
+        slice.combo === 3 ||
+        slice.combo === 5 ||
+        slice.combo === 7 ||
+        slice.combo === 10
+
+      setFloats((current) =>
+        [
+          ...current,
+          {
+            id,
+            points: slice.points,
+            x: slice.x,
+            y: slice.y,
+            bonus: slice.bonus,
+            rainbow: slice.variant === 'rainbow',
+          },
+        ].slice(-10),
+      )
+
+      if (slice.bonus || milestone) {
+        setImpact({ id, rainbow: slice.variant === 'rainbow' })
+        setBurst({
+          id,
+          word:
+            slice.variant === 'rainbow'
+              ? 'RAINBOW!'
+              : slice.variant === 'golden'
+                ? 'GOLDEN!'
+                : comboBurstWord(slice.combo),
+          meta: `${slice.bonus ? 'BONUS' : slice.objectKind} · +${slice.points}${
+            slice.multiplier > 1 ? ` · x${slice.multiplier}` : ''
+          }`,
+          x: Math.min(84, Math.max(16, slice.x * 100)),
+          y: Math.min(72, Math.max(24, slice.y * 100)),
+          rotate: (Math.random() - 0.5) * 10,
+          drift: (Math.random() - 0.5) * 90,
+        })
+      }
     })
     return () => {
       unsubscribeHud()
-      unsubscribeRep()
+      unsubscribeEvent()
+      unsubscribeSlice()
     }
   }, [session])
+
+  useEffect(() => {
+    if (!gameEvent) return
+    const timer = window.setTimeout(() => setGameEvent(null), 2_400)
+    return () => window.clearTimeout(timer)
+  }, [gameEvent])
+
+  useEffect(() => {
+    if (!impact) return
+    const timer = window.setTimeout(
+      () => setImpact(null),
+      impact.rainbow ? 1_300 : 720,
+    )
+    return () => window.clearTimeout(timer)
+  }, [impact])
 
   useEffect(() => {
     const video = videoRef.current
@@ -149,31 +230,37 @@ export function GameplayScreen({
           </div>
 
           <div className="score-board">
-            <span className="hud-label">HUSS COUNT</span>
+            <span className="hud-label">HUSS POINTS</span>
             <span key={hud.score} className="score-board__value">
               {scoreLabel}
             </span>
             <span className="score-board__tag">TOTAL</span>
-            {burst && (
-              <span key={`float-${burst.id}`} className="score-float" aria-hidden="true">
-                +1
+            {hud.multiplier > 1 && (
+              <span key={`multi-${hud.multiplier}`} className="score-board__multi">
+                x{hud.multiplier}
               </span>
             )}
           </div>
 
-          <div className={`streak-box${hud.streak > 0 ? ' is-hot' : ''}`}>
+          <div className={`streak-box${hud.combo > 0 ? ' is-hot' : ''}`}>
             <span className="hud-label">
-              <Flame size={13} /> STREAK
+              <Flame size={13} /> COMBO
             </span>
             <span className="streak-box__value">
               <span>x</span>
-              {hud.streak || 0}
+              {hud.combo || 0}
             </span>
-            <span className="streak-box__best">BEST {hud.bestStreak}</span>
+            <span className="streak-box__best">BEST {hud.bestCombo}</span>
           </div>
 
           <div className="gameplay__actions">
-            <SoundToggle muted={muted} onToggle={onToggleSound} compact />
+            <SoundToggle
+              muted={muted}
+              volume={volume}
+              onToggle={onToggleSound}
+              onVolumeChange={onVolumeChange}
+              compact
+            />
             <button
               type="button"
               className="icon-button"
@@ -191,7 +278,7 @@ export function GameplayScreen({
       </header>
 
       <main className="gameplay__stage-wrap">
-        <div className="gameplay__stage">
+        <div className={`gameplay__stage${impact ? ' is-shaking' : ''}`}>
           <video
             ref={videoRef}
             className="gameplay__video"
@@ -202,6 +289,13 @@ export function GameplayScreen({
           <canvas ref={canvasRef} className="gameplay__canvas" />
           <div className="gameplay__vignette" />
           <div className="gameplay__scanline" />
+          {impact?.rainbow && (
+            <div
+              key={`rainbow-${impact.id}`}
+              className="rainbow-flash"
+              aria-hidden="true"
+            />
+          )}
           <div className="stage-corners" aria-hidden="true">
             <span />
             <span />
@@ -214,15 +308,53 @@ export function GameplayScreen({
               <span className="live-chip__dot" />
               LIVE · LOCAL
             </span>
-            <span
-              className={`hand-chip${hud.handCount > 0 ? ' is-on' : ' is-off'}`}
-            >
-              <Hand size={14} />
-              {hud.handCount > 0
-                ? `${hud.handCount} HAND${hud.handCount > 1 ? 'S' : ''} LOCKED`
-                : 'SHOW YOUR HANDS'}
-            </span>
+            <div className="gameplay__stage-top-right">
+              {hud.doublePoints && (
+                <span className="mod-chip mod-chip--double">x2 POINTS</span>
+              )}
+              {hud.slowMotion && (
+                <span className="mod-chip mod-chip--slow">SLOW-MO</span>
+              )}
+              <span
+                className={`hand-chip${hud.handCount > 0 ? ' is-on' : ' is-off'}`}
+              >
+                <span className="hand-chip__dot" aria-hidden="true" />
+                <Hand size={14} />
+                {hud.handCount > 0
+                  ? `TRACKING LIVE · ${hud.handCount} HAND${hud.handCount > 1 ? 'S' : ''}`
+                  : 'TRACKING LOST · SHOW YOUR HANDS'}
+              </span>
+            </div>
           </div>
+
+          {gameEvent && (
+            <div
+              key={gameEvent.id}
+              className={`gameplay-event gameplay-event--${gameEvent.type}`}
+              role="status"
+            >
+              <strong>{gameEvent.title}</strong>
+              <span>{gameEvent.detail}</span>
+            </div>
+          )}
+
+          {floats.map((float) => (
+            <span
+              key={float.id}
+              className={`slice-float${float.bonus ? ' is-bonus' : ''}${
+                float.rainbow ? ' is-rainbow' : ''
+              }`}
+              style={
+                {
+                  left: `${float.x * 100}%`,
+                  top: `${float.y * 100}%`,
+                } as CSSProperties
+              }
+              aria-hidden="true"
+            >
+              +{float.points}
+            </span>
+          ))}
 
           {burst && (
             <div
@@ -230,24 +362,24 @@ export function GameplayScreen({
               className="huss-burst"
               style={
                 {
+                  left: `${burst.x}%`,
+                  top: `${burst.y}%`,
                   '--burst-rot': `${burst.rotate}deg`,
                   '--burst-drift': `${burst.drift}px`,
                 } as CSSProperties
               }
               aria-hidden="true"
             >
-              <span className="huss-burst__word">HUSS!</span>
-              <span className="huss-burst__meta">
-                {burst.hand.toUpperCase()} HAND · +1
-              </span>
+              <span className="huss-burst__word">{burst.word}</span>
+              <span className="huss-burst__meta">{burst.meta}</span>
               <span className="huss-burst__ring" />
               <span className="huss-burst__ring huss-burst__ring--two" />
             </div>
           )}
 
-          {hud.streak >= 5 && (
-            <div key={`combo-${hud.streak}`} className="combo-callout">
-              <Flame size={16} /> {comboLabel(hud.streak)}
+          {hud.combo >= 3 && (
+            <div key={`combo-${hud.combo}`} className="combo-callout">
+              <Flame size={16} /> {comboLabel(hud.combo)} · x{hud.multiplier}
             </div>
           )}
 
@@ -261,15 +393,15 @@ export function GameplayScreen({
           {hud.score === 0 && hud.handCount > 0 && !paused && (
             <div className="start-prompt">
               <span className="start-prompt__line" />
-              <strong>NOW ALTERNATE UP + DOWN</strong>
-              <span>Big vertical moves. Complete the cycle.</span>
+              <strong>SLICE THE FLYING HUSS</strong>
+              <span>Flick your index fingertip through the objects.</span>
               <span className="start-prompt__line" />
             </div>
           )}
 
           <div className="gameplay__stage-bottom">
             <span className="stage-hint">
-              <Zap size={14} /> UP · DOWN · HUSS
+              <Zap size={14} /> SWIPE · SLICE · HUSS
             </span>
             <span className="stage-privacy">
               <ShieldCheck size={13} /> NO RECORDING
@@ -280,17 +412,19 @@ export function GameplayScreen({
 
       <footer className="gameplay__controls">
         <div className="gameplay__streak-readout">
-          <span className={`streak-flame${hud.streak > 0 ? ' is-on' : ''}`}>
+          <span className={`streak-flame${hud.combo > 0 ? ' is-on' : ''}`}>
             <Flame size={18} />
           </span>
           <span>
-            <b>{hud.streak > 0 ? `x${hud.streak}` : 'NO STREAK'}</b>
-            <small>{hud.streak > 0 ? 'KEEP IT ROLLING' : 'MAKE IT WEIRD'}</small>
+            <b>{hud.combo > 0 ? `x${hud.combo} COMBO` : 'NO COMBO'}</b>
+            <small>{hud.combo > 0 ? 'KEEP SLICING' : 'FIND THE FLOW'}</small>
           </span>
         </div>
 
         <span className="gameplay__microcopy">
-          {urgent ? 'FINAL SECONDS. ABSOLUTE HUSS.' : 'PALMS IN · HANDS ALTERNATING · NO MERCY'}
+          {urgent
+            ? 'FINAL SECONDS. ABSOLUTE HUSS.'
+            : 'INDEX FINGERTIP = BLADE · SLICE THE HUSS'}
         </span>
 
         <div className="gameplay__buttons">
@@ -320,13 +454,13 @@ export function GameplayScreen({
               CAN WAIT.
             </h2>
             <p className="pause-panel__copy">
-              Timer stopped. Hands off the clock. The 6-7 will resume when
-              you&apos;re ready.
+              Timer stopped. The objects are frozen mid-air. The 6-7 will
+              resume when you&apos;re ready.
             </p>
 
             <div className="pause-stats">
               <div>
-                <span>HUSS</span>
+                <span>POINTS</span>
                 <b>{hud.score}</b>
               </div>
               <div>
@@ -334,8 +468,8 @@ export function GameplayScreen({
                 <b>{seconds}s</b>
               </div>
               <div>
-                <span>BEST STREAK</span>
-                <b>x{hud.bestStreak}</b>
+                <span>BEST COMBO</span>
+                <b>x{hud.bestCombo}</b>
               </div>
             </div>
 
@@ -357,7 +491,12 @@ export function GameplayScreen({
             </div>
 
             <div className="pause-panel__footer">
-              <SoundToggle muted={muted} onToggle={onToggleSound} />
+              <SoundToggle
+                muted={muted}
+                volume={volume}
+                onToggle={onToggleSound}
+                onVolumeChange={onVolumeChange}
+              />
               <span>ESC TO {paused ? 'RESUME' : 'PAUSE'}</span>
             </div>
           </div>
@@ -367,9 +506,19 @@ export function GameplayScreen({
   )
 }
 
-function comboLabel(streak: number): string {
-  if (streak >= 30) return 'HUSS OVERLOAD'
-  if (streak >= 20) return 'UNCLEAN HUSS'
-  if (streak >= 10) return 'CERTIFIED MENACE'
-  return 'HUSS COMBO'
+/** Word used for the one-shot milestone burst at 3, 5, 7, and 10 slices. */
+function comboBurstWord(combo: number): string {
+  if (combo >= 10) return 'UNSTOPPABLE!'
+  if (combo >= 7) return 'BRO IS COOKING!'
+  if (combo >= 5) return 'ABSOLUTE CINEMA!'
+  return 'HUSS COMBO!'
+}
+
+/** Persistent combo readout shown under the spotlight. */
+function comboLabel(combo: number): string {
+  if (combo >= 10) return 'HUSS GOD MODE'
+  if (combo >= 7) return 'BRO IS COOKING!'
+  if (combo >= 5) return 'ABSOLUTE CINEMA!'
+  if (combo >= 3) return 'UNSTOPPABLE!'
+  return 'HUSS COMBO!'
 }

@@ -1,8 +1,10 @@
 import { useEffect, useRef, useState, type RefObject } from 'react'
 import {
   AlertTriangle,
+  ArrowDown,
   ArrowLeft,
   ArrowRight,
+  ArrowUp,
   Camera,
   Check,
   CircleDashed,
@@ -15,13 +17,14 @@ import {
   Timer,
 } from 'lucide-react'
 import type { GameSession } from '../game/GameSession'
-import { TUNING_PRESETS } from '../game/GestureDetectionService'
+import { TUNING_PRESETS } from '../game/SliceDetectionService'
 import type {
-  GestureTuning,
   HandLabel,
   HudState,
   SessionFailure,
   SessionPhase,
+  SliceTuning,
+  TrackingState,
 } from '../game/types'
 import { loadTuning, saveTuning, sanitizeTuning } from '../game/tuningStorage'
 import { Brand } from './Brand'
@@ -34,7 +37,9 @@ interface CameraSetupScreenProps {
   stream: MediaStream | null
   failure: SessionFailure | null
   muted: boolean
+  volume: number
   onToggleSound: () => void
+  onVolumeChange: (volume: number) => void
   onBack: () => void
   onRetry: () => void
   onStart: () => void
@@ -44,11 +49,32 @@ const EMPTY_HUD: HudState = {
   remainingMs: 30000,
   durationMs: 30000,
   score: 0,
-  streak: 0,
-  bestStreak: 0,
+  combo: 0,
+  bestCombo: 0,
+  multiplier: 1,
+  bonusCount: 0,
+  doublePoints: false,
+  slowMotion: false,
   handCount: 0,
   handLabels: [],
 }
+
+interface CalibrationCoverage {
+  left: boolean
+  right: boolean
+  up: boolean
+  down: boolean
+}
+
+const EMPTY_COVERAGE: CalibrationCoverage = {
+  left: false,
+  right: false,
+  up: false,
+  down: false,
+}
+
+/** How far the fingertip must travel from its starting point to register a direction. */
+const CALIBRATION_TRAVEL = 0.08
 
 export function CameraSetupScreen({
   session,
@@ -57,7 +83,9 @@ export function CameraSetupScreen({
   stream,
   failure,
   muted,
+  volume,
   onToggleSound,
+  onVolumeChange,
   onBack,
   onRetry,
   onStart,
@@ -65,12 +93,22 @@ export function CameraSetupScreen({
   const videoRef = useRef<HTMLVideoElement>(null)
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const [hud, setHud] = useState<HudState>(EMPTY_HUD)
-  const [tuning, setTuning] = useState<GestureTuning>(() => loadTuning())
+  const [tuning, setTuning] = useState<SliceTuning>(() => loadTuning())
+  const [coverage, setCoverage] = useState<CalibrationCoverage>(EMPTY_COVERAGE)
+  const [hasTracked, setHasTracked] = useState(false)
+  const coverageRef = useRef<CalibrationCoverage>(EMPTY_COVERAGE)
+  const originRef = useRef<{ x: number; y: number } | null>(null)
+  const hasTrackedRef = useRef(false)
 
   const ready = phase === 'ready'
   const loading = phase === 'requesting-camera' || phase === 'loading-tracking'
   const errored = phase === 'error' || Boolean(failure)
   const handsDetected = hud.handCount > 0
+  const directionsComplete =
+    coverage.left && coverage.right && coverage.up && coverage.down
+  // Calibration is optional, but a live finger must have been seen at least
+  // once before the round can start.
+  const canStart = ready && hasTracked
 
   useEffect(() => {
     const video = hostVideoRef.current
@@ -93,6 +131,45 @@ export function CameraSetupScreen({
   }, [session])
 
   useEffect(() => {
+    const unsubscribe = session.on('tracking', (state: TrackingState) => {
+      const tip = state.tips[0]
+      if (!tip || !tip.visible) return
+
+      if (!hasTrackedRef.current) {
+        hasTrackedRef.current = true
+        setHasTracked(true)
+      }
+
+      if (!originRef.current) {
+        originRef.current = { x: tip.x, y: tip.y }
+      }
+      const origin = originRef.current
+      const dx = tip.x - origin.x
+      const dy = tip.y - origin.y
+      const next = { ...coverageRef.current }
+      if (dx < -CALIBRATION_TRAVEL) next.left = true
+      if (dx > CALIBRATION_TRAVEL) next.right = true
+      if (dy < -CALIBRATION_TRAVEL) next.up = true
+      if (dy > CALIBRATION_TRAVEL) next.down = true
+
+      const changed =
+        next.left !== coverageRef.current.left ||
+        next.right !== coverageRef.current.right ||
+        next.up !== coverageRef.current.up ||
+        next.down !== coverageRef.current.down
+
+      if (changed) {
+        // Re-centre after each successful direction so all four are reachable
+        // no matter where the finger first appeared.
+        originRef.current = { x: tip.x, y: tip.y }
+        coverageRef.current = next
+        setCoverage(next)
+      }
+    })
+    return unsubscribe
+  }, [session])
+
+  useEffect(() => {
     const video = videoRef.current
     if (!video || !stream) return
     video.srcObject = stream
@@ -102,7 +179,7 @@ export function CameraSetupScreen({
     }
   }, [stream])
 
-  function applyTuning(next: GestureTuning, persist = true) {
+  function applyTuning(next: SliceTuning, persist = true) {
     const safe = sanitizeTuning(next)
     setTuning(safe)
     session.setTuning(safe)
@@ -125,7 +202,13 @@ export function CameraSetupScreen({
           <ArrowLeft size={17} /> BACK
         </button>
         <Brand small />
-        <SoundToggle muted={muted} onToggle={onToggleSound} compact />
+        <SoundToggle
+          muted={muted}
+          volume={volume}
+          onToggle={onToggleSound}
+          onVolumeChange={onVolumeChange}
+          compact
+        />
       </header>
 
       <main className="setup__main">
@@ -223,7 +306,7 @@ export function CameraSetupScreen({
                       <span className="hand-hunt__ping" />
                     </div>
                     <strong>I CAN&apos;T SEE YOUR HANDS</strong>
-                    <span>Step back. Show your palms. Big vertical moves.</span>
+                    <span>Step back. Show your palms. Point your index finger.</span>
                   </div>
                 )}
 
@@ -234,6 +317,45 @@ export function CameraSetupScreen({
                   </div>
                 )}
               </div>
+
+              {ready && (
+                <div
+                  className={`camera-stage__calibration${
+                    handsDetected ? ' is-live' : ' is-waiting'
+                  }`}
+                >
+                  <div className="calibration__head">
+                    <span className="calibration__status">
+                      <span className="calibration__dot" />
+                      {handsDetected ? 'INDEX FINGER TRACKED' : 'NO FINGER DETECTED'}
+                    </span>
+                    <span className="calibration__count">
+                      {directionsComplete
+                        ? 'CALIBRATED'
+                        : `${countCoverage(coverage)}/4`}
+                    </span>
+                  </div>
+                  <p className="calibration__prompt">
+                    {directionsComplete
+                      ? 'Tracking confirmed — start when you are ready.'
+                      : 'Point one index finger at the camera, then draw ← → ↑ ↓'}
+                  </p>
+                  <div className="calibration__directions" aria-hidden="true">
+                    <span className={coverage.left ? 'is-done' : ''}>
+                      <ArrowLeft size={13} /> LEFT
+                    </span>
+                    <span className={coverage.right ? 'is-done' : ''}>
+                      RIGHT <ArrowRight size={13} />
+                    </span>
+                    <span className={coverage.up ? 'is-done' : ''}>
+                      <ArrowUp size={13} /> UP
+                    </span>
+                    <span className={coverage.down ? 'is-done' : ''}>
+                      DOWN <ArrowDown size={13} />
+                    </span>
+                  </div>
+                </div>
+              )}
 
               <div className="camera-stage__bottom">
                 <span>
@@ -269,6 +391,19 @@ export function CameraSetupScreen({
                         : 'WAITING'
                   }
                 />
+                <ReadinessRow
+                  label="Index finger"
+                  state={hasTracked ? 'done' : ready ? 'active' : 'idle'}
+                  detail={
+                    hasTracked
+                      ? directionsComplete
+                        ? 'CALIBRATED'
+                        : 'TRACKED'
+                      : ready
+                        ? 'POINT IT'
+                        : 'WAITING'
+                  }
+                />
               </div>
 
               <div className="setup-tip">
@@ -276,8 +411,8 @@ export function CameraSetupScreen({
                 <div>
                   <strong>THE HUSS STANCE</strong>
                   <p>
-                    Palms facing each other. Alternate one hand up, one hand
-                    down. Make it obvious.
+                    Point your index finger at the camera and flick it through
+                    the flying objects. Slow hands barely graze.
                   </p>
                 </div>
               </div>
@@ -285,12 +420,20 @@ export function CameraSetupScreen({
               <button
                 type="button"
                 className="btn btn--primary btn--start"
-                disabled={!ready}
+                disabled={!canStart}
                 onClick={onStart}
               >
-                <span>{ready ? 'START CHALLENGE' : loading ? 'GETTING READY…' : 'NOT READY'}</span>
+                <span>
+                  {loading
+                    ? 'GETTING READY…'
+                    : ready && !hasTracked
+                      ? 'SHOW YOUR INDEX FINGER'
+                      : ready
+                        ? 'START CHALLENGE'
+                        : 'NOT READY'}
+                </span>
                 <span className="btn__icon">
-                  {loading ? (
+                  {loading || (ready && !hasTracked) ? (
                     <LoaderCircle size={22} className="spin" />
                   ) : (
                     <ArrowRight size={22} />
@@ -300,8 +443,10 @@ export function CameraSetupScreen({
 
               {ready && !handsDetected && (
                 <p className="setup__warning">
-                  <AlertTriangle size={14} /> No hands yet — you can start, but
-                  the score will stay very lonely.
+                  <AlertTriangle size={14} />
+                  {hasTracked
+                    ? 'Finger lost — put your hand back in frame before starting.'
+                    : 'Point your index finger at the camera to wake the blade.'}
                 </p>
               )}
 
@@ -313,7 +458,7 @@ export function CameraSetupScreen({
               <details className="tuning">
                 <summary>
                   <SlidersHorizontal size={16} />
-                  TUNE THE HUSS DETECTOR
+                  TUNE THE SLICE DETECTOR
                   <span>NERD MODE</span>
                 </summary>
                 <div className="tuning__body">
@@ -335,18 +480,18 @@ export function CameraSetupScreen({
 
                   <label className="range-row">
                     <span>
-                      WAVE SIZE <b>{(tuning.minAmplitude * 100).toFixed(1)}%</b>
+                      BLADE SIZE <b>{(tuning.tipRadius * 100).toFixed(1)}%</b>
                     </span>
                     <input
                       type="range"
-                      min="2"
-                      max="12"
+                      min="3.5"
+                      max="14"
                       step="0.2"
-                      value={tuning.minAmplitude * 100}
+                      value={tuning.tipRadius * 100}
                       onChange={(event) =>
                         applyTuning({
                           ...tuning,
-                          minAmplitude: Number(event.target.value) / 100,
+                          tipRadius: Number(event.target.value) / 100,
                         })
                       }
                     />
@@ -354,43 +499,46 @@ export function CameraSetupScreen({
 
                   <label className="range-row">
                     <span>
-                      MIN TIME BETWEEN HUSS <b>{tuning.minCycleMs}ms</b>
+                      MIN SWIPE SPEED <b>{tuning.minSwipeSpeed.toFixed(2)}x</b>
                     </span>
                     <input
                       type="range"
-                      min="110"
-                      max="420"
+                      min="20"
+                      max="200"
                       step="5"
-                      value={tuning.minCycleMs}
+                      value={tuning.minSwipeSpeed * 100}
                       onChange={(event) =>
                         applyTuning({
                           ...tuning,
-                          minCycleMs: Number(event.target.value),
+                          minSwipeSpeed: Number(event.target.value) / 100,
                         })
                       }
                     />
                   </label>
 
-                  <label className="check-row">
+                  <label className="range-row">
+                    <span>
+                      SMOOTHING <b>{tuning.smoothingMs}ms</b>
+                    </span>
                     <input
-                      type="checkbox"
-                      checked={tuning.requireAlternation}
+                      type="range"
+                      min="6"
+                      max="60"
+                      step="1"
+                      value={tuning.smoothingMs}
                       onChange={(event) =>
                         applyTuning({
                           ...tuning,
-                          requireAlternation: event.target.checked,
+                          smoothingMs: Number(event.target.value),
                         })
                       }
                     />
-                    <span>
-                      STRICT ALTERNATION
-                      <small>Counts only left-right alternating reps.</small>
-                    </span>
                   </label>
 
                   <div className="tuning__foot">
                     <span>
-                      Smaller wave = easier. Longer cooldown = harder to spam.
+                      Bigger blade and lower speed = easier slices. Smoothing
+                      trades responsiveness for calm.
                     </span>
                     <button
                       type="button"
@@ -494,15 +642,25 @@ function hintForError(code: SessionFailure['code']): string {
   }
 }
 
+function countCoverage(coverage: CalibrationCoverage): number {
+  return (
+    Number(coverage.left) +
+    Number(coverage.right) +
+    Number(coverage.up) +
+    Number(coverage.down)
+  )
+}
+
 function formatHandLabels(labels: HandLabel[]): string {
   if (labels.length === 0) return 'HANDS'
   if (labels.length === 2) return 'LEFT + RIGHT HANDS'
   return `${labels[0].toUpperCase()} HAND`
 }
 
-function isPreset(current: GestureTuning, preset: GestureTuning): boolean {
+function isPreset(current: SliceTuning, preset: SliceTuning): boolean {
   return (
-    Math.abs(current.minAmplitude - preset.minAmplitude) < 0.0001 &&
-    Math.abs(current.minCycleMs - preset.minCycleMs) < 0.0001
+    Math.abs(current.minSwipeSpeed - preset.minSwipeSpeed) < 0.0001 &&
+    Math.abs(current.tipRadius - preset.tipRadius) < 0.0001 &&
+    Math.abs(current.historyMs - preset.historyMs) < 0.0001
   )
 }

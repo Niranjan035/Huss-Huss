@@ -5,17 +5,20 @@ export const CHALLENGE_DURATION_MS = 30_000
 
 export function buildResults(
   score: number,
-  bestStreak: number,
+  bestCombo: number,
   durationMs: number,
-  repsByHand: Record<HandLabel, number>,
+  slicesByHand: Record<HandLabel, number>,
+  bonusCount = 0,
 ): GameResults {
   const safeDuration = Math.max(1, durationMs)
+  const totalSlices = slicesByHand.Left + slicesByHand.Right
   return {
     score,
-    bestStreak,
+    bestCombo,
     durationMs: safeDuration,
-    repsPerSecond: score / (safeDuration / 1000),
-    repsByHand: { ...repsByHand },
+    slicesPerSecond: totalSlices / (safeDuration / 1000),
+    slicesByHand: { ...slicesByHand },
+    bonusCount,
     rank: rankForScore(score),
     nextRank: nextRankForScore(score),
     toNextRank: nextRankDistance(score),

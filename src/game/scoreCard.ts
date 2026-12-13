@@ -39,7 +39,7 @@ export async function createScoreCardBlob(results: GameResults): Promise<Blob> {
 
   ctx.font = '700 26px "Space Grotesk", sans-serif'
   ctx.fillStyle = '#a7a7b3'
-  ctx.fillText('TOTAL HUSS', WIDTH / 2, 610)
+  ctx.fillText('TOTAL POINTS', WIDTH / 2, 610)
 
   drawRankPill(ctx, results)
   drawHeadline(ctx, results)
@@ -199,11 +199,11 @@ function drawStats(ctx: CanvasRenderingContext2D, results: GameResults): void {
   ctx.stroke()
 
   const columns = [
-    { label: 'BEST STREAK', value: `x${results.bestStreak}`, x: 230 },
-    { label: 'HUSS / SECOND', value: results.repsPerSecond.toFixed(1), x: 540 },
+    { label: 'BEST COMBO', value: `x${results.bestCombo}`, x: 230 },
+    { label: 'SLICES / SECOND', value: results.slicesPerSecond.toFixed(1), x: 540 },
     {
       label: 'HAND SPLIT',
-      value: `${results.repsByHand.Left}L · ${results.repsByHand.Right}R`,
+      value: `${results.slicesByHand.Left}L · ${results.slicesByHand.Right}R`,
       x: 850,
     },
   ]

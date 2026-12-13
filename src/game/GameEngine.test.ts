@@ -2,106 +2,440 @@ import { describe, expect, it } from 'vitest'
 import { GameEngine } from './GameEngine'
 import { buildResults, CHALLENGE_DURATION_MS } from './results'
 import { rankForScore, RANKS } from './ranks'
-import type { TrackedHand } from './types'
+import type { HandLabel, TrackedHand } from './types'
 
-const FRAME_MS = 1000 / 60
+const FRAME_MS = 16
 
-function trackedHand(y: number): TrackedHand {
+function handAt(
+  tipX: number,
+  tipY: number,
+  label: HandLabel = 'Left',
+  confidence = 0.95,
+): TrackedHand {
+  const landmarks = Array.from({ length: 21 }, (_, index) =>
+    index === 8 ? { x: tipX, y: tipY } : { x: tipX, y: tipY },
+  )
   return {
-    label: 'Left',
-    confidence: 0.95,
-    landmarks: [],
-    palmX: 0.5,
-    palmY: y,
+    label,
+    confidence,
+    landmarks,
+    palmX: tipX,
+    palmY: tipY,
     palmSize: 0.12,
   }
 }
 
-function sample(time: number): number {
-  const keyframes: Array<[number, number]> = [
-    [0, 0.5],
-    [180, 0.51],
-    [520, 0.72],
-    [760, 0.73],
-    [1260, 0.42],
-    [1520, 0.55],
-  ]
-  for (let index = 1; index < keyframes.length; index += 1) {
-    const [nextTime, nextY] = keyframes[index]
-    if (time <= nextTime) {
-      const [prevTime, prevY] = keyframes[index - 1]
-      const progress = (time - prevTime) / (nextTime - prevTime)
-      return prevY + (nextY - prevY) * progress
-    }
-  }
-  return keyframes[keyframes.length - 1][1]
+interface SwipeResult {
+  endTime: number
+  events: ReturnType<GameEngine['update']>
 }
 
-describe('GameEngine', () => {
-  it('turns completed detector cycles into score, streak, and hand split', () => {
-    const engine = new GameEngine({ smoothingMs: 34, minCycleMs: 150, minStrokeMs: 50 })
-    engine.start(0)
+function swipe(
+  engine: GameEngine,
+  fromX: number,
+  toX: number,
+  startTime: number,
+  duration = 128,
+  y = 0.5,
+): SwipeResult {
+  const events: ReturnType<GameEngine['update']> = []
+  let endTime = startTime
+  for (let t = startTime; t <= startTime + duration; t += FRAME_MS) {
+    const progress = Math.min(1, (t - startTime) / duration)
+    const x = fromX + (toX - fromX) * progress
+    events.push(...engine.update([handAt(x, y)], t))
+    endTime = t
+  }
+  return { events, endTime }
+}
 
-    let reps = 0
-    let lastTimestamp = 0
-    for (let t = 0; t <= 1520; t += FRAME_MS) {
-      reps += engine.update([trackedHand(sample(t))], t).length
-      lastTimestamp = t
+describe('GameEngine slicing', () => {
+  it('scores a fast swipe through an object exactly once', () => {
+    const engine = new GameEngine({}, { autoSpawn: false })
+    engine.start(0)
+    engine.update([handAt(0.2, 0.5)], FRAME_MS)
+    engine.spawnObject({
+      x: 0.5,
+      y: 0.5,
+      radius: 0.06,
+      bornAt: FRAME_MS,
+    })
+
+    const { events, endTime } = swipe(engine, 0.2, 0.8, 32)
+    expect(events).toHaveLength(1)
+    expect(events[0]).toMatchObject({
+      hand: 'Left',
+      combo: 1,
+      multiplier: 1,
+      points: 1,
+      bonus: false,
+    })
+
+    // Continued motion cannot score the same, already-sliced object again.
+    const repeat = swipe(engine, 0.8, 0.2, endTime + FRAME_MS)
+    expect(repeat.events).toHaveLength(0)
+
+    const snapshot = engine.getSnapshot(endTime)
+    expect(snapshot.score).toBe(1)
+    expect(snapshot.combo).toBe(1)
+    expect(snapshot.bestCombo).toBe(1)
+    expect(snapshot.slicesByHand.Left).toBe(1)
+    expect(snapshot.slicesByHand.Right).toBe(0)
+  })
+
+  it('does not score a slow hand drift through the same object', () => {
+    const engine = new GameEngine({}, { autoSpawn: false })
+    engine.start(0)
+    engine.update([handAt(0.3, 0.5)], FRAME_MS)
+    engine.spawnObject({ x: 0.5, y: 0.5, radius: 0.06, bornAt: FRAME_MS })
+
+    let events: ReturnType<GameEngine['update']> = []
+    for (let t = 32; t <= 2000; t += FRAME_MS) {
+      const progress = (t - 32) / 1968
+      events = events.concat(engine.update([handAt(0.3 + progress * 0.4, 0.5)], t))
     }
 
-    const snapshot = engine.getSnapshot(lastTimestamp)
-    expect(reps).toBe(1)
-    expect(snapshot.score).toBe(1)
-    expect(snapshot.streak).toBe(1)
-    expect(snapshot.bestStreak).toBe(1)
-    expect(snapshot.repsByHand.Left).toBe(1)
-    expect(snapshot.repsByHand.Right).toBe(0)
+    expect(events).toHaveLength(0)
+    expect(engine.getSnapshot(2000).score).toBe(0)
+  })
+
+  it('slices multiple objects touched by the same swipe', () => {
+    const engine = new GameEngine({}, { autoSpawn: false })
+    engine.start(0)
+    engine.update([handAt(0.2, 0.5)], FRAME_MS)
+    engine.spawnObject({ x: 0.42, y: 0.5, radius: 0.05, bornAt: FRAME_MS })
+    engine.spawnObject({ x: 0.58, y: 0.5, radius: 0.05, bornAt: FRAME_MS })
+
+    const { events } = swipe(engine, 0.2, 0.8, 32)
+    expect(events).toHaveLength(2)
+    expect(engine.getSnapshot(200).slicesByHand.Left).toBe(2)
+    expect(engine.getSnapshot(200).score).toBe(2)
+  })
+
+  it('applies a combo multiplier and keeps the best combo in the results', () => {
+    const engine = new GameEngine({}, { autoSpawn: false })
+    engine.start(0)
+    engine.update([handAt(0.2, 0.5)], FRAME_MS)
+    let t = 32
+    const all: ReturnType<GameEngine['update']> = []
+
+    for (let index = 0; index < 3; index += 1) {
+      engine.spawnObject({ x: 0.5, y: 0.5, radius: 0.06, bornAt: t })
+      const leftToRight = index % 2 === 0
+      const result = swipe(
+        engine,
+        leftToRight ? 0.2 : 0.8,
+        leftToRight ? 0.8 : 0.2,
+        t,
+      )
+      all.push(...result.events)
+      t = result.endTime + FRAME_MS
+    }
+
+    expect(all.map((event) => event.combo)).toEqual([1, 2, 3])
+    expect(all.map((event) => event.multiplier)).toEqual([1, 1, 2])
+    expect(all.map((event) => event.points)).toEqual([1, 1, 2])
+
+    const snapshot = engine.getSnapshot(t)
+    expect(snapshot.score).toBe(4)
+    expect(snapshot.bestCombo).toBe(3)
+    expect(engine.getResults(t).bestCombo).toBe(3)
+  })
+
+  it('counts bonus objects and awards their base points', () => {
+    const engine = new GameEngine({}, { autoSpawn: false })
+    engine.start(0)
+    engine.update([handAt(0.2, 0.5)], FRAME_MS)
+    engine.spawnObject({
+      x: 0.5,
+      y: 0.5,
+      radius: 0.056,
+      bonus: true,
+      basePoints: 3,
+      bornAt: FRAME_MS,
+    })
+
+    const { events, endTime } = swipe(engine, 0.2, 0.8, 32)
+    expect(events).toHaveLength(1)
+    expect(events[0]).toMatchObject({ bonus: true, points: 3 })
+
+    const snapshot = engine.getSnapshot(endTime)
+    expect(snapshot.score).toBe(3)
+    expect(snapshot.bonusCount).toBe(1)
+  })
+
+  it('mirrors the camera so a right-side hand slices a stage-left object', () => {
+    const engine = new GameEngine({}, { autoSpawn: false })
+    engine.start(0)
+    engine.update([handAt(0.95, 0.5)], FRAME_MS)
+    engine.spawnObject({ x: 0.2, y: 0.5, radius: 0.06, bornAt: FRAME_MS })
+
+    // Camera-space tips travel right-to-left; mirrored stage space travels
+    // left-to-right and crosses the stage-left object.
+    const { events } = swipe(engine, 0.95, 0.7, 32)
+    expect(events).toHaveLength(1)
+  })
+
+  it('expires the visible combo after the grace period without losing the best', () => {
+    const engine = new GameEngine({}, { autoSpawn: false })
+    engine.start(0)
+    engine.update([handAt(0.2, 0.5)], FRAME_MS)
+    engine.spawnObject({ x: 0.5, y: 0.5, radius: 0.06, bornAt: FRAME_MS })
+
+    const { endTime } = swipe(engine, 0.2, 0.8, 32)
+    expect(engine.getSnapshot(endTime).combo).toBe(1)
+    expect(engine.tick(endTime + 400)).toBe(false)
+    expect(engine.tick(endTime + 2000)).toBe(true)
+
+    const snapshot = engine.getSnapshot(endTime + 2000)
+    expect(snapshot.combo).toBe(0)
+    expect(snapshot.bestCombo).toBe(1)
+  })
+
+  it('spawns objects over time and freezes them while paused', () => {
+    const engine = new GameEngine({}, { autoSpawn: true, rng: () => 0.5 })
+    engine.start(0)
+    engine.update([], 500)
+    engine.update([], 900)
+    const beforePause = engine.getRenderState(900).objects.length
+    expect(beforePause).toBeGreaterThan(0)
+
+    engine.pause(1000)
+    const frozenAt = engine.getRenderState(1000).objects[0]
+    engine.resume(1600)
+    const afterResume = engine.getRenderState(1600).objects[0]
+    expect(afterResume.x).toBe(frozenAt.x)
+    expect(afterResume.y).toBe(frozenAt.y)
   })
 
   it('ignores frames before the round starts or after it stops', () => {
-    const engine = new GameEngine({ smoothingMs: 34 })
-    expect(engine.update([trackedHand(0.5)], 16)).toEqual([])
+    const engine = new GameEngine({}, { autoSpawn: false })
+    expect(engine.update([handAt(0.5, 0.5)], FRAME_MS)).toEqual([])
 
     engine.start(0)
     engine.stop()
-    expect(engine.update([trackedHand(0.5)], 32)).toEqual([])
+    expect(engine.update([handAt(0.5, 0.5)], 32)).toEqual([])
   })
+})
 
-  it('expires the visible streak after the grace period', () => {
-    const engine = new GameEngine({ smoothingMs: 34, minCycleMs: 150, minStrokeMs: 50 })
+describe('surprise objects and random events', () => {
+  it('emits exactly one slice event per object even after repeated swipes', () => {
+    const engine = new GameEngine({}, { autoSpawn: false })
     engine.start(0)
+    engine.update([handAt(0.2, 0.5)], FRAME_MS)
 
-    for (let t = 0; t <= 1520; t += FRAME_MS) {
-      engine.update([trackedHand(sample(t))], t)
+    for (let index = 0; index < 10; index += 1) {
+      engine.spawnObject({
+        x: 0.25 + index * 0.05,
+        y: 0.5,
+        radius: 0.05,
+        bornAt: FRAME_MS,
+        rotation: 0,
+        spin: 0,
+      })
     }
 
-    expect(engine.getSnapshot(1520).streak).toBe(1)
-    expect(engine.tick(1600)).toBe(false)
-    expect(engine.tick(4000)).toBe(true)
-    expect(engine.getSnapshot(4000).streak).toBe(0)
-    expect(engine.getSnapshot(4000).bestStreak).toBe(1)
+    const { events, endTime } = swipe(engine, 0.2, 0.8, 32)
+    expect(events).toHaveLength(10)
+
+    const repeat = swipe(engine, 0.8, 0.2, endTime + FRAME_MS)
+    expect(repeat.events).toHaveLength(0)
+    expect(engine.getSnapshot(endTime).slicesByHand.Left).toBe(10)
   })
 
-  it('keeps a streak alive across a normal pause between reps', () => {
-    const engine = new GameEngine({ smoothingMs: 34, minCycleMs: 150, minStrokeMs: 50 })
+  it('awards 5 points for a Golden HUSS and counts it as a bonus', () => {
+    const engine = new GameEngine({}, { autoSpawn: false })
     engine.start(0)
+    engine.update([handAt(0.2, 0.5)], FRAME_MS)
+    engine.spawnObject({
+      x: 0.5,
+      y: 0.5,
+      radius: 0.06,
+      variant: 'golden',
+      bornAt: FRAME_MS,
+      rotation: 0,
+      spin: 0,
+    })
 
-    let lastTimestamp = 0
-    for (let cycle = 0; cycle < 3; cycle += 1) {
-      const startAt = cycle * 1620
-      for (let t = 0; t <= 1520; t += FRAME_MS) {
-        lastTimestamp = startAt + t
-        engine.update([trackedHand(sample(t))], lastTimestamp)
-      }
+    const { events, endTime } = swipe(engine, 0.2, 0.8, 32)
+    expect(events).toHaveLength(1)
+    expect(events[0]).toMatchObject({
+      variant: 'golden',
+      bonus: true,
+      points: 5,
+    })
+    expect(engine.getSnapshot(endTime).bonusCount).toBe(1)
+  })
+
+  it('awards 10 points for a Rainbow HUSS and starts double points', () => {
+    const engine = new GameEngine({}, { autoSpawn: false })
+    engine.start(0)
+    engine.update([handAt(0.2, 0.5)], FRAME_MS)
+    engine.spawnObject({
+      x: 0.5,
+      y: 0.5,
+      radius: 0.06,
+      variant: 'rainbow',
+      bornAt: FRAME_MS,
+      rotation: 0,
+      spin: 0,
+    })
+
+    const { events, endTime } = swipe(engine, 0.2, 0.8, 32)
+    expect(events).toHaveLength(1)
+    expect(events[0]).toMatchObject({
+      variant: 'rainbow',
+      bonus: true,
+      points: 10,
+    })
+    expect(engine.getSnapshot(endTime).doublePoints).toBe(true)
+    expect(engine.drainEvents().map((event) => event.type)).toContain('rainbow')
+  })
+
+  it.each([
+    ['duck', 2],
+    ['chicken', 3],
+    ['sunglasses', 2],
+    ['meme', 4],
+    ['star', 3],
+  ] as const)('gives a sliced %s its own point value', (variant, points) => {
+    const engine = new GameEngine({}, { autoSpawn: false })
+    engine.start(0)
+    engine.update([handAt(0.2, 0.5)], FRAME_MS)
+    engine.spawnObject({
+      x: 0.5,
+      y: 0.5,
+      radius: 0.06,
+      variant,
+      bornAt: FRAME_MS,
+      rotation: 0,
+      spin: 0,
+    })
+
+    const { events } = swipe(engine, 0.2, 0.8, 32)
+    expect(events).toHaveLength(1)
+    expect(events[0]).toMatchObject({ variant, points, bonus: false })
+  })
+
+  it('steps the multiplier at 3, 5, and 10 consecutive slices', () => {
+    const engine = new GameEngine({}, { autoSpawn: false })
+    engine.start(0)
+    engine.update([handAt(0.2, 0.5)], FRAME_MS)
+
+    const multipliers: number[] = []
+    let t = 32
+    for (let index = 0; index < 10; index += 1) {
+      engine.spawnObject({
+        x: 0.5,
+        y: 0.5,
+        radius: 0.06,
+        bornAt: t,
+        rotation: 0,
+        spin: 0,
+      })
+      const leftToRight = index % 2 === 0
+      const result = swipe(
+        engine,
+        leftToRight ? 0.2 : 0.8,
+        leftToRight ? 0.8 : 0.2,
+        t,
+      )
+      multipliers.push(result.events[0]?.multiplier ?? 0)
+      t = result.endTime + FRAME_MS
     }
 
-    const snapshot = engine.getSnapshot(lastTimestamp)
-    expect(snapshot.score).toBe(3)
-    expect(snapshot.streak).toBe(3)
-    expect(snapshot.bestStreak).toBe(3)
-    expect(engine.tick(lastTimestamp + 1500)).toBe(false)
-    expect(engine.getSnapshot(lastTimestamp + 1500).streak).toBe(3)
-    expect(engine.tick(lastTimestamp + 2200)).toBe(true)
+    expect(multipliers).toEqual([1, 1, 2, 2, 3, 3, 3, 3, 3, 5])
+    expect(engine.getSnapshot(t).bestCombo).toBe(10)
+  })
+
+  it('can trigger a rare double-points event that doubles a slice', () => {
+    const engine = new GameEngine(
+      {},
+      {
+        autoSpawn: false,
+        rng: () => 0.1,
+      },
+    )
+    engine.start(0)
+    engine.update([handAt(0.2, 0.5)], 13_984)
+    engine.spawnObject({
+      x: 0.5,
+      y: 0.5,
+      radius: 0.06,
+      bornAt: 14_000,
+      rotation: 0,
+      spin: 0,
+    })
+
+    const { events } = swipe(engine, 0.2, 0.8, 14_000)
+    expect(engine.drainEvents().map((event) => event.type)).toContain('double')
+    expect(events).toHaveLength(1)
+    expect(events[0].points).toBe(2)
+    expect(engine.getSnapshot(14_128).doublePoints).toBe(true)
+  })
+
+  it('spawns a golden rain of bonus objects', () => {
+    let calls = 0
+    const engine = new GameEngine(
+      {},
+      {
+        autoSpawn: false,
+        rng: () => {
+          calls += 1
+          return calls === 1 ? 0.5 : 0.7
+        },
+      },
+    )
+    engine.start(0)
+    engine.update([], 14_000)
+
+    expect(engine.drainEvents().map((event) => event.type)).toContain('golden-rain')
+    const objects = engine.getRenderState(14_000).objects
+    expect(objects).toHaveLength(3)
+    expect(objects.every((object) => object.variant === 'golden')).toBe(true)
+  })
+
+  it('can trigger a short HUSS frenzy', () => {
+    let calls = 0
+    const engine = new GameEngine(
+      {},
+      {
+        autoSpawn: false,
+        rng: () => {
+          calls += 1
+          return calls === 1 ? 0.5 : 0.9
+        },
+      },
+    )
+    engine.start(0)
+    engine.update([], 14_000)
+
+    expect(engine.drainEvents().map((event) => event.type)).toContain('frenzy')
+    expect(engine.getRenderState(14_000).objects).toHaveLength(4)
+  })
+
+  it('slows object motion during a slow-motion event', () => {
+    const engine = new GameEngine({}, { autoSpawn: false, rng: () => 0.5 })
+    engine.start(0)
+    engine.spawnObject({
+      x: 0.5,
+      y: 0.5,
+      vx: 0,
+      vy: -0.2,
+      gravity: 0,
+      bornAt: 13_984,
+      rotation: 0,
+      spin: 0,
+    })
+
+    engine.update([], 14_000)
+    expect(engine.drainEvents().map((event) => event.type)).toContain('slow')
+    expect(engine.getSnapshot(14_500).slowMotion).toBe(true)
+
+    engine.update([], 15_000)
+    const y = engine.getRenderState(15_000).objects[0]?.y ?? 0
+    // Full-speed motion would be near 0.30; slow motion leaves it higher.
+    expect(y).toBeGreaterThan(0.38)
   })
 })
 
@@ -132,21 +466,39 @@ describe('ranks and results', () => {
     }
   })
 
-  it('builds average reps, next rank distance, and timestamped results', () => {
-    const results = buildResults(20, 6, CHALLENGE_DURATION_MS, { Left: 12, Right: 8 })
+  it('builds slice averages, next rank distance, and timestamped results', () => {
+    const results = buildResults(
+      20,
+      6,
+      CHALLENGE_DURATION_MS,
+      { Left: 12, Right: 8 },
+      2,
+    )
 
     expect(results.score).toBe(20)
-    expect(results.bestStreak).toBe(6)
-    expect(results.repsPerSecond).toBeCloseTo(20 / 30, 5)
-    expect(results.repsByHand).toEqual({ Left: 12, Right: 8 })
+    expect(results.bestCombo).toBe(6)
+    expect(results.slicesPerSecond).toBeCloseTo(20 / 30, 5)
+    expect(results.slicesByHand).toEqual({ Left: 12, Right: 8 })
+    expect(results.bonusCount).toBe(2)
     expect(results.rank.name).toBe('HUSS APPRENTICE')
     expect(results.nextRank?.name).toBe('HUSS ENJOYER')
     expect(results.toNextRank).toBe(1)
     expect(results.completedAt).toBeGreaterThan(0)
   })
 
+  it('derives slices per second from confirmed slices, not weighted points', () => {
+    const results = buildResults(40, 5, CHALLENGE_DURATION_MS, { Left: 10, Right: 10 })
+    expect(results.slicesPerSecond).toBeCloseTo(20 / 30, 5)
+  })
+
   it('returns no next rank at the top', () => {
-    const results = buildResults(90, 42, CHALLENGE_DURATION_MS, { Left: 45, Right: 45 })
+    const results = buildResults(
+      90,
+      42,
+      CHALLENGE_DURATION_MS,
+      { Left: 45, Right: 45 },
+      0,
+    )
     expect(results.rank.name).toBe('HUSS FINAL BOSS')
     expect(results.nextRank).toBeNull()
     expect(results.toNextRank).toBe(0)

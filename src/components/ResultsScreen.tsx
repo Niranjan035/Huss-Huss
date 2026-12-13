@@ -19,7 +19,9 @@ import { SoundToggle } from './SoundToggle'
 interface ResultsScreenProps {
   results: GameResults
   muted: boolean
+  volume: number
   onToggleSound: () => void
+  onVolumeChange: (volume: number) => void
   onPlayAgain: () => void
   onHome: () => void
 }
@@ -31,7 +33,9 @@ const CONFETTI_COLORS = ['#d8ff3e', '#ff3f8e', '#f4f1e8', '#c084fc', '#38bdf8']
 export function ResultsScreen({
   results,
   muted,
+  volume,
   onToggleSound,
+  onVolumeChange,
   onPlayAgain,
   onHome,
 }: ResultsScreenProps) {
@@ -108,7 +112,7 @@ export function ResultsScreen({
       const safeScore = String(results.score).padStart(3, '0')
       const fileName = `huss-score-${safeScore}.png`
       const file = new File([blob], fileName, { type: 'image/png' })
-      const shareText = `I scored ${results.score} HUSS in 30 seconds. Rank: ${results.rank.name}. Think you can out-HUSS me?`
+      const shareText = `I scored ${results.score} HUSS points in 30 seconds. Rank: ${results.rank.name}. Think you can out-HUSS me?`
 
       const canShareFiles =
         typeof navigator.share === 'function' &&
@@ -192,7 +196,13 @@ export function ResultsScreen({
         <Brand small onHome={onHome} />
         <div className="results__nav-actions">
           <span className="nav-note">THE EVIDENCE IS IN</span>
-          <SoundToggle muted={muted} onToggle={onToggleSound} compact />
+          <SoundToggle
+            muted={muted}
+            volume={volume}
+            onToggle={onToggleSound}
+            onVolumeChange={onVolumeChange}
+            compact
+          />
         </div>
       </header>
 
@@ -207,8 +217,8 @@ export function ResultsScreen({
 
           <div className="results__score-row">
             <div className="results__score">
-              <span className="results__score-label">TOTAL HUSS</span>
-              <span className="results__score-value" aria-label={`${results.score} HUSS`}>
+              <span className="results__score-label">TOTAL POINTS</span>
+              <span className="results__score-value" aria-label={`${results.score} HUSS points`}>
                 {displayScore}
               </span>
             </div>
@@ -229,19 +239,19 @@ export function ResultsScreen({
           <div className="results__stats">
             <div className="result-stat">
               <Flame size={18} />
-              <span>BEST STREAK</span>
-              <b>x{results.bestStreak}</b>
+              <span>BEST COMBO</span>
+              <b>x{results.bestCombo}</b>
             </div>
             <div className="result-stat">
               <Gauge size={18} />
-              <span>HUSS / SEC</span>
-              <b>{results.repsPerSecond.toFixed(1)}</b>
+              <span>SLICES / SEC</span>
+              <b>{results.slicesPerSecond.toFixed(1)}</b>
             </div>
             <div className="result-stat">
               <Hand size={18} />
               <span>L / R SPLIT</span>
               <b>
-                {results.repsByHand.Left} · {results.repsByHand.Right}
+                {results.slicesByHand.Left} · {results.slicesByHand.Right}
               </b>
             </div>
           </div>

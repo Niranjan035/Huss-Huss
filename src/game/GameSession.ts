@@ -1,27 +1,37 @@
 import { CameraError, CameraManager } from './CameraManager'
-import { GameEngine } from './GameEngine'
+import { drawGameplayFrame } from './drawGameplay'
+import { drawHandOverlay } from './drawHands'
+import { GameEngine, type SpawnOptions } from './GameEngine'
 import { GameTimer } from './GameTimer'
 import { HandTrackingService } from './HandTrackingService'
-import { drawHandOverlay } from './drawHands'
-import { buildResults } from './results'
+import { projectToStage } from './projection'
 import { CHALLENGE_DURATION_MS } from './results'
 import type {
   GameResults,
-  GestureTuning,
   HandLabel,
   HudState,
-  RepEvent,
   SessionEvents,
   SessionFailure,
   SessionPhase,
+  SliceEvent,
+  SliceTuning,
   TrackedHand,
+  TrackingState,
+  Viewport,
 } from './types'
 
 type ListenerMap = {
   [K in keyof SessionEvents]: Set<(payload: SessionEvents[K]) => void>
 }
 
-const DETECT_INTERVAL_MS = 33
+/**
+ * Detection is limited to roughly one pass per display frame, not one per
+ * camera frame. The video-frame guard inside the tracker prevents duplicate
+ * work, so this only removes the old artificial 33ms delay.
+ */
+const DETECT_INTERVAL_MS = 16
+/** Hold the HUD "hands locked" state briefly so one missed frame cannot flash. */
+const HUD_HAND_GRACE_MS = 280
 const DEFAULT_DURATION_MS = CHALLENGE_DURATION_MS
 
 export class GameSession {
@@ -38,6 +48,8 @@ export class GameSession {
   private generation = 0
   private lastDetectAt = 0
   private currentHands: TrackedHand[] = []
+  private lastVisibleHands: TrackedHand[] = []
+  private lastVisibleHandsAt = 0
   private lastHandSignature = ''
   private lastHudSignature = ''
   private lastHudAt = 0
@@ -48,6 +60,7 @@ export class GameSession {
 
   constructor() {
     this.camera.onEnded = () => this.handleCameraEnded()
+    this.installDebugBridge()
   }
 
   on<K extends keyof SessionEvents>(
@@ -69,11 +82,11 @@ export class GameSession {
     return this.phase
   }
 
-  getTuning(): GestureTuning {
+  getTuning(): SliceTuning {
     return this.engine.getTuning()
   }
 
-  setTuning(tuning: Partial<GestureTuning>): void {
+  setTuning(tuning: Partial<SliceTuning>): void {
     this.engine.setTuning(tuning)
   }
 
@@ -120,7 +133,7 @@ export class GameSession {
 
     this.durationMs = durationMs
     const now = performance.now()
-    this.engine.start(now)
+    this.engine.start(now, this.durationMs)
     this.paused = false
     this.phase = 'playing'
     this.emit('phase', 'playing')
@@ -129,9 +142,9 @@ export class GameSession {
     this.timer.start(durationMs, {
       onTick: (remainingMs) => {
         const tickNow = performance.now()
-        const streakExpired = this.engine.tick(tickNow)
+        const comboExpired = this.engine.tick(tickNow)
         this.publishHud(remainingMs, true)
-        if (streakExpired) {
+        if (comboExpired) {
           this.lastHudAt = tickNow
         }
       },
@@ -146,6 +159,7 @@ export class GameSession {
     this.phase = 'paused'
     this.paused = true
     this.timer.pause()
+    this.engine.pause(performance.now())
     this.emit('phase', 'paused')
     this.publishHud(this.timer.getRemainingMs(), true)
   }
@@ -154,6 +168,7 @@ export class GameSession {
     if (this.phase !== 'paused') return
     this.phase = 'playing'
     this.paused = false
+    this.engine.resume(performance.now())
     this.engine.tick(performance.now())
     this.timer.resume()
     this.emit('phase', 'playing')
@@ -189,6 +204,8 @@ export class GameSession {
     this.video = null
     this.overlay = null
     this.currentHands = []
+    this.lastVisibleHands = []
+    this.lastVisibleHandsAt = 0
     this.lastHandSignature = ''
     this.paused = false
     this.phase = 'idle'
@@ -250,59 +267,200 @@ export class GameSession {
       this.rafId = requestAnimationFrame(loop)
       const now = performance.now()
 
-      if (this.paused) return
-      if (this.phase === 'finished' || this.phase === 'error') return
+      if (this.phase === 'finished' || this.phase === 'error' || this.phase === 'idle') {
+        return
+      }
       if (!this.tracker || !this.video) return
-      if (now - this.lastDetectAt < DETECT_INTERVAL_MS) return
 
-      this.lastDetectAt = now
+      if (!this.paused && now - this.lastDetectAt >= DETECT_INTERVAL_MS) {
+        this.lastDetectAt = now
 
-      try {
-        const frame = this.tracker.detect(this.video, now)
-        if (!frame) return
+        try {
+          const frame = this.tracker.detect(this.video, now)
+          if (frame) {
+            this.currentHands = frame.hands
+            const visibleHands = this.resolveVisibleHands(frame.hands, now)
+            const viewport = this.getViewport()
 
-        this.currentHands = frame.hands
-        if (this.overlay) {
-          drawHandOverlay(
-            this.overlay,
-            frame.hands,
-            this.video.videoWidth,
-            this.video.videoHeight,
-          )
-        }
+            const signature = visibleHands
+              .map((hand) => hand.label)
+              .sort()
+              .join('|')
+            const handsChanged = signature !== this.lastHandSignature
+            this.lastHandSignature = signature
 
-        const signature = frame.hands
-          .map((hand) => hand.label)
-          .sort()
-          .join('|')
-        const handsChanged = signature !== this.lastHandSignature
-        this.lastHandSignature = signature
+            if (this.phase === 'playing') {
+              const slices = this.engine.update(frame.hands, frame.timestamp, viewport)
+              for (const slice of slices) {
+                this.emit('slice', slice)
+              }
+              for (const event of this.engine.drainEvents()) {
+                this.emit('event', event)
+              }
+            }
 
-        if (this.phase === 'playing') {
-          const reps = this.engine.update(frame.hands, now)
-          for (const rep of reps) {
-            this.emit('rep', rep)
+            this.emitTracking(frame.hands, visibleHands, viewport)
+
+            if (handsChanged) {
+              this.publishHud(
+                this.timer.isRunning() ? this.timer.getRemainingMs() : this.durationMs,
+                true,
+              )
+            } else if (this.phase === 'ready' && now - this.lastHudAt > 650) {
+              this.publishHud(this.durationMs, false)
+            }
+          }
+
+          this.loopErrors = 0
+        } catch (error) {
+          this.loopErrors += 1
+          const message = error instanceof Error ? error.message : String(error)
+          if (this.loopErrors === 1 || message !== this.lastLoopErrorMessage) {
+            console.error('Hand tracking frame failed', error)
+            this.lastLoopErrorMessage = message
           }
         }
+      }
 
-        if (handsChanged) {
-          this.publishHud(this.timer.isRunning() ? this.timer.getRemainingMs() : this.durationMs, true)
-        } else if (this.phase === 'ready' && now - this.lastHudAt > 650) {
-          this.publishHud(this.durationMs, false)
-        }
-
-        this.loopErrors = 0
-      } catch (error) {
-        this.loopErrors += 1
-        const message = error instanceof Error ? error.message : String(error)
-        if (this.loopErrors === 1 || message !== this.lastLoopErrorMessage) {
-          console.error('Hand tracking frame failed', error)
-          this.lastLoopErrorMessage = message
-        }
+      if (!this.paused) {
+        this.renderFrame(now)
       }
     }
 
     this.rafId = requestAnimationFrame(loop)
+  }
+
+  private renderFrame(now: number): void {
+    const overlay = this.overlay
+    const video = this.video
+    if (!overlay || !video) return
+
+    if (this.phase === 'playing') {
+      drawGameplayFrame(
+        overlay,
+        this.engine.getRenderState(now),
+        this.currentHands,
+        video.videoWidth,
+        video.videoHeight,
+      )
+      return
+    }
+
+    drawHandOverlay(
+      overlay,
+      this.currentHands,
+      video.videoWidth,
+      video.videoHeight,
+    )
+  }
+
+  /**
+   * Browser tests can add `?slice-test=1` to place objects under the real
+   * tracked fingertip. Slicing, scoring and audio still run through the normal
+   * MediaPipe → detector → engine path.
+   */
+  private installDebugBridge(): void {
+    if (typeof window === 'undefined') return
+    if (!new URLSearchParams(window.location.search).has('slice-test')) return
+
+    const bridge = {
+      spawn: (
+        x: number,
+        y: number,
+        options: Omit<SpawnOptions, 'x' | 'y'> = {},
+      ) => {
+        if (this.phase !== 'playing') return false
+        this.engine.spawnObject({
+          x,
+          y,
+          radius: 0.07,
+          bornAt: performance.now(),
+          ...options,
+        })
+        return true
+      },
+      tips: () => this.engine.getRenderState(performance.now()).tips,
+      snapshot: () => this.engine.getSnapshot(performance.now()),
+      tuning: () => this.engine.getTuning(),
+      phase: () => this.phase,
+    }
+
+    ;(
+      window as Window & { __hussDebug?: typeof bridge }
+    ).__hussDebug = bridge
+  }
+
+  private getViewport(): Viewport | null {
+    const overlay = this.overlay
+    const video = this.video
+    if (!overlay || !video) return null
+    const stageWidth = overlay.clientWidth
+    const stageHeight = overlay.clientHeight
+    if (
+      stageWidth <= 0 ||
+      stageHeight <= 0 ||
+      video.videoWidth <= 0 ||
+      video.videoHeight <= 0
+    ) {
+      return null
+    }
+    return {
+      videoWidth: video.videoWidth,
+      videoHeight: video.videoHeight,
+      stageWidth,
+      stageHeight,
+    }
+  }
+
+  /**
+   * MediaPipe sometimes drops a hand for a single frame. Hold the last known
+   * hand set for a short grace period so the HUD and status chip do not strobe.
+   */
+  private resolveVisibleHands(hands: TrackedHand[], now: number): TrackedHand[] {
+    if (hands.length > 0) {
+      this.lastVisibleHands = hands
+      this.lastVisibleHandsAt = now
+      return hands
+    }
+    if (
+      this.lastVisibleHandsAt > 0 &&
+      now - this.lastVisibleHandsAt <= HUD_HAND_GRACE_MS
+    ) {
+      return this.lastVisibleHands
+    }
+    return []
+  }
+
+  private emitTracking(
+    hands: TrackedHand[],
+    visibleHands: TrackedHand[],
+    viewport: Viewport | null,
+  ): void {
+    // Prefer the debounced hand set so calibration and status chips stay steady
+    // through a single dropped MediaPipe frame.
+    const source = visibleHands.length > 0 ? visibleHands : hands
+    const tips = source.flatMap((hand) => {
+      const tip = hand.landmarks[8]
+      if (!tip) return []
+      const point = projectToStage(viewport, tip.x, tip.y)
+      return [
+        {
+          label: hand.label,
+          x: point.x,
+          y: point.y,
+          confidence: hand.confidence,
+          visible: true,
+        },
+      ]
+    })
+
+    const state: TrackingState = {
+      active: visibleHands.length > 0,
+      handCount: visibleHands.length,
+      hands: visibleHands.map((hand) => hand.label).sort(),
+      tips,
+    }
+    this.emit('tracking', state)
   }
 
   private stopLoop(): void {
@@ -316,13 +474,7 @@ export class GameSession {
     if (this.phase === 'finished') return
 
     const now = performance.now()
-    const snapshot = this.engine.getSnapshot(now)
-    const results: GameResults = buildResults(
-      snapshot.score,
-      snapshot.bestStreak,
-      this.durationMs,
-      snapshot.repsByHand,
-    )
+    const results: GameResults = this.engine.getResults(now)
 
     this.phase = 'finished'
     this.paused = true
@@ -341,6 +493,8 @@ export class GameSession {
     this.camera.stop()
     this.overlay = null
     this.currentHands = []
+    this.lastVisibleHands = []
+    this.lastVisibleHandsAt = 0
     this.lastHandSignature = ''
     this.emit('stream', null)
   }
@@ -368,20 +522,29 @@ export class GameSession {
   private publishHud(remainingMs: number, force: boolean): void {
     const now = performance.now()
     const snapshot = this.engine.getSnapshot(now)
-    const handLabels = this.currentHands
-      .map((hand) => hand.label)
-      .sort() as HandLabel[]
+    const hands =
+      this.currentHands.length > 0
+        ? this.currentHands
+        : this.lastVisibleHandsAt > 0 &&
+            now - this.lastVisibleHandsAt <= HUD_HAND_GRACE_MS
+          ? this.lastVisibleHands
+          : []
+    const handLabels = hands.map((hand) => hand.label).sort() as HandLabel[]
     const hud: HudState = {
       remainingMs: Math.max(0, remainingMs),
       durationMs: this.durationMs,
       score: snapshot.score,
-      streak: snapshot.streak,
-      bestStreak: snapshot.bestStreak,
+      combo: snapshot.combo,
+      bestCombo: snapshot.bestCombo,
+      multiplier: snapshot.multiplier,
+      bonusCount: snapshot.bonusCount,
+      doublePoints: snapshot.doublePoints,
+      slowMotion: snapshot.slowMotion,
       handCount: handLabels.length,
       handLabels,
     }
 
-    const signature = `${hud.handCount}|${hud.score}|${hud.streak}|${Math.ceil(hud.remainingMs / 100)}`
+    const signature = `${hud.handCount}|${hud.score}|${hud.combo}|${hud.multiplier}|${hud.bonusCount}|${hud.doublePoints}|${hud.slowMotion}|${Math.ceil(hud.remainingMs / 100)}`
     if (!force && signature === this.lastHudSignature) return
 
     this.lastHudSignature = signature
@@ -459,4 +622,4 @@ function cameraFailureTitle(code: CameraError['code']): string {
   }
 }
 
-export type { RepEvent }
+export type { SliceEvent }
